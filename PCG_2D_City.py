@@ -24,7 +24,6 @@ Run it
     python city_generator.py --help          (shows every option)
 
 Controls in the window
-----------------------
     R          new random city
     UP / DOWN  add / remove 100 buildings (same city layout)
     S          save a PNG screenshot
