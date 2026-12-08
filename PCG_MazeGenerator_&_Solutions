@@ -1,0 +1,904 @@
+"""
+Maze Lab
+An animated maze generator with real-time path-finding, built with pygame.
+
+Watch a maze carve itself out, walk through it yourself, or let one of four
+search algorithms solve it from wherever you are standing. Each algorithm
+leaves its own coloured trail, and the side panel shows how long each one
+took, how many cells it had to explore and how long its path is.
+
+Algorithms
+    1  BFS     Breadth-First Search   always finds the shortest path
+    2  DFS     Depth-First Search     dives deep, path is usually long
+    3  A*      A-Star                 shortest path, explores less than BFS
+    4  Greedy  Greedy Best-First      heads straight for the goal, not always shortest
+
+Controls
+    Arrow keys / WASD   move the player
+    1 2 3 4             solve with one algorithm (starts from the player)
+    R                   race all four algorithms at the same time
+    C                   clear all trails
+    N                   new maze
+    G                   switch generator (Recursive Backtracker / Prim's)
+    L                   change how many loops the maze has
+    + / -               bigger / smaller maze
+    [ / ]               slower / faster animation
+    Space               skip the current animation
+    Esc                 quit
+
+Everything on the right-hand panel is also a clickable button.
+Run
+    pip install pygame
+    python maze_lab.py
+"""
+
+import heapq
+import math
+import random
+import sys
+import time
+from collections import deque
+
+import pygame
+
+# Settings
+WINDOW_SIZE = (1320, 820)
+MIN_WINDOW = (1040, 780)
+PANEL_W = 350
+FPS = 60
+
+START_COLS = 31          # maze width in cells, rows adapt to the window shape
+MIN_COLS, MAX_COLS = 9, 91
+TIMING_RUNS = 3          # each solver is timed this many times, best time is shown
+
+LOOP_LEVELS = [("None", 0.0), ("Some", 0.12), ("Many", 0.35)]
+GENERATORS = ["Backtracker", "Prim's"]
+
+# wall bits
+N, E, S, W = 1, 2, 4, 8
+DIRS = {N: (0, -1), E: (1, 0), S: (0, 1), W: (-1, 0)}
+OPPOSITE = {N: S, S: N, E: W, W: E}
+
+THEME = {
+    "bg":         (14, 16, 26),
+    "floor":      (30, 34, 52),
+    "floor_alt":  (33, 37, 56),
+    "void":       (19, 21, 33),
+    "wall_a":     (140, 160, 210),
+    "wall_b":     (206, 176, 236),
+    "panel":      (21, 24, 37),
+    "card":       (31, 35, 54),
+    "card_hover": (42, 47, 70),
+    "text":       (232, 234, 242),
+    "dim":        (140, 146, 172),
+    "accent":     (255, 214, 102),
+    "start":      (86, 222, 150),
+    "goal":       (255, 92, 118),
+    "player":     (250, 250, 255),
+    "gen_head":   (255, 214, 102),
+}
+
+ALGORITHMS = [
+    {"key": "bfs",    "name": "BFS",    "full": "Breadth-First", "color": (72, 200, 255),  "hotkey": "1"},
+    {"key": "dfs",    "name": "DFS",    "full": "Depth-First",   "color": (255, 128, 72),  "hotkey": "2"},
+    {"key": "astar",  "name": "A*",     "full": "A-Star",        "color": (255, 222, 80),  "hotkey": "3"},
+    {"key": "greedy", "name": "Greedy", "full": "Best-First",    "color": (226, 112, 255), "hotkey": "4"},
+]
+
+
+def lerp_color(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def lighten(color, amount):
+    return tuple(max(0, min(255, c + amount)) for c in color)
+
+# The maze itself
+class Maze:
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.walls = [[N | E | S | W for _ in range(cols)] for _ in range(rows)]
+        self.visited = set()          # cells reached by the generator so far
+
+    def in_bounds(self, x, y):
+        return 0 <= x < self.cols and 0 <= y < self.rows
+
+    def carve(self, x, y, d):
+        dx, dy = DIRS[d]
+        self.walls[y][x] &= ~d
+        self.walls[y + dy][x + dx] &= ~OPPOSITE[d]
+
+    def can_move(self, cell, d):
+        x, y = cell
+        return not self.walls[y][x] & d
+
+    def open_neighbors(self, cell):
+        x, y = cell
+        w = self.walls[y][x]
+        for d, (dx, dy) in DIRS.items():
+            if not w & d:
+                yield (x + dx, y + dy)
+
+
+# Generators: written as Python generators so every carve can be animated
+def generate_backtracker(maze, rng):
+    """Recursive backtracker: long winding corridors, few branches."""
+    start = (rng.randrange(maze.cols), rng.randrange(maze.rows))
+    maze.visited.add(start)
+    stack = [start]
+    while stack:
+        x, y = stack[-1]
+        options = []
+        for d, (dx, dy) in DIRS.items():
+            nx, ny = x + dx, y + dy
+            if maze.in_bounds(nx, ny) and (nx, ny) not in maze.visited:
+                options.append((d, nx, ny))
+        if options:
+            d, nx, ny = rng.choice(options)
+            maze.carve(x, y, d)
+            maze.visited.add((nx, ny))
+            stack.append((nx, ny))
+            yield (nx, ny)
+        else:
+            stack.pop()
+            if stack:
+                yield stack[-1]
+
+
+def generate_prim(maze, rng):
+    """Randomised Prim's: lots of short branches and dead ends."""
+    start = (rng.randrange(maze.cols), rng.randrange(maze.rows))
+    maze.visited.add(start)
+    frontier = []
+
+    def add_frontier(x, y):
+        for d, (dx, dy) in DIRS.items():
+            nx, ny = x + dx, y + dy
+            if maze.in_bounds(nx, ny) and (nx, ny) not in maze.visited:
+                frontier.append((x, y, d))
+
+    add_frontier(*start)
+    while frontier:
+        i = rng.randrange(len(frontier))
+        frontier[i], frontier[-1] = frontier[-1], frontier[i]
+        x, y, d = frontier.pop()
+        dx, dy = DIRS[d]
+        nx, ny = x + dx, y + dy
+        if (nx, ny) in maze.visited:
+            continue
+        maze.carve(x, y, d)
+        maze.visited.add((nx, ny))
+        add_frontier(nx, ny)
+        yield (nx, ny)
+
+
+def add_loops(maze, chance, rng):
+    """Knock through some dead ends so there is more than one route."""
+    for y in range(maze.rows):
+        for x in range(maze.cols):
+            w = maze.walls[y][x]
+            if bin(w).count("1") != 3 or rng.random() > chance:
+                continue
+            options = [d for d, (dx, dy) in DIRS.items()
+                       if w & d and maze.in_bounds(x + dx, y + dy)]
+            if options:
+                maze.carve(x, y, rng.choice(options))
+
+
+# Solvers: each returns (cells in the order they were explored, path)
+def build_path(came_from, goal):
+    if goal not in came_from:
+        return None
+    path, cell = [], goal
+    while cell is not None:
+        path.append(cell)
+        cell = came_from[cell]
+    path.reverse()
+    return path
+
+
+def manhattan(a, b):
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def solve_bfs(maze, start, goal):
+    came_from = {start: None}
+    queue = deque([start])
+    order = []
+    while queue:
+        cell = queue.popleft()
+        order.append(cell)
+        if cell == goal:
+            break
+        for nb in maze.open_neighbors(cell):
+            if nb not in came_from:
+                came_from[nb] = cell
+                queue.append(nb)
+    return order, build_path(came_from, goal)
+
+
+def solve_dfs(maze, start, goal):
+    came_from = {start: None}
+    stack = [start]
+    seen = set()
+    order = []
+    while stack:
+        cell = stack.pop()
+        if cell in seen:
+            continue
+        seen.add(cell)
+        order.append(cell)
+        if cell == goal:
+            break
+        for nb in maze.open_neighbors(cell):
+            if nb not in seen:
+                came_from[nb] = cell
+                stack.append(nb)
+    return order, build_path(came_from, goal)
+
+
+def solve_astar(maze, start, goal):
+    came_from = {start: None}
+    cost = {start: 0}
+    tie = 0
+    heap = [(manhattan(start, goal), 0, tie, start)]
+    closed = set()
+    order = []
+    while heap:
+        _, _, _, cell = heapq.heappop(heap)
+        if cell in closed:
+            continue
+        closed.add(cell)
+        order.append(cell)
+        if cell == goal:
+            break
+        for nb in maze.open_neighbors(cell):
+            new_cost = cost[cell] + 1
+            if new_cost < cost.get(nb, math.inf):
+                cost[nb] = new_cost
+                came_from[nb] = cell
+                tie += 1
+                # prefer deeper nodes on ties, it keeps A* from fanning out
+                heapq.heappush(heap, (new_cost + manhattan(nb, goal), -new_cost, tie, nb))
+    return order, build_path(came_from, goal)
+
+
+def solve_greedy(maze, start, goal):
+    came_from = {start: None}
+    tie = 0
+    heap = [(manhattan(start, goal), tie, start)]
+    closed = set()
+    order = []
+    while heap:
+        _, _, cell = heapq.heappop(heap)
+        if cell in closed:
+            continue
+        closed.add(cell)
+        order.append(cell)
+        if cell == goal:
+            break
+        for nb in maze.open_neighbors(cell):
+            if nb not in came_from:
+                came_from[nb] = cell
+                tie += 1
+                heapq.heappush(heap, (manhattan(nb, goal), tie, nb))
+    return order, build_path(came_from, goal)
+
+
+SOLVERS = {"bfs": solve_bfs, "dfs": solve_dfs, "astar": solve_astar, "greedy": solve_greedy}
+
+
+class SolverRun:
+    """One algorithm's result plus the state of its animation."""
+
+    def __init__(self, algo, index, order, path, ms, race):
+        self.algo = algo
+        self.index = index
+        self.order = order
+        self.path = path
+        self.ms = ms
+        self.race = race
+        self.shown = 0            # explored cells painted so far
+        self.explore_f = 0.0
+        self.path_f = 0.0
+        self.show_explored = True
+        self.done = False
+        self.overlay = None
+
+    @property
+    def exploring(self):
+        return self.shown < len(self.order)
+
+    @property
+    def status(self):
+        if self.done:
+            return "Solved" if self.path else "No path"
+        return "Exploring" if self.exploring else "Tracing path"
+
+# The application
+
+class MazeLab:
+    def __init__(self, screen):
+        self.screen = screen
+        self.clock = pygame.time.Clock()
+        self.f_title = pygame.font.SysFont("segoeui,arial", 30, bold=True)
+        self.f_head = pygame.font.SysFont("segoeui,arial", 14, bold=True)
+        self.f_body = pygame.font.SysFont("segoeui,arial", 15)
+        self.f_bold = pygame.font.SysFont("segoeui,arial", 16, bold=True)
+        self.f_small = pygame.font.SysFont("segoeui,arial", 13)
+
+        self.cols = START_COLS
+        self.gen_index = 0
+        self.loop_index = 1
+        self.speed = 1.0
+        self.runs = {}
+        self.toasts = []
+        self.hits = []            # clickable button rects, rebuilt every frame
+        self.new_maze()
+
+    #layou
+    def maze_area(self):
+        sw, sh = self.screen.get_size()
+        return pygame.Rect(26, 26, sw - PANEL_W - 52, sh - 26 - 58)
+
+    def layout(self):
+        area = self.maze_area()
+        self.cs = max(5, min(area.w // self.cols, area.h // self.rows))
+        self.t = max(2, self.cs // 6)                      # wall thickness
+        self.pad = self.t
+        mw, mh = self.cols * self.cs, self.rows * self.cs
+        self.origin = (area.x + (area.w - mw) // 2, area.y + (area.h - mh) // 2)
+        size = (mw + 2 * self.pad, mh + 2 * self.pad)
+        self.maze_surf = pygame.Surface(size)
+        self.render_full()
+        for run in self.runs.values():
+            run.overlay = pygame.Surface(size, pygame.SRCALPHA)
+            if run.show_explored:
+                self.paint_explored(run, run.order[:run.shown])
+
+    #maze lifecycle
+    def new_maze(self):
+        area = self.maze_area()
+        self.rows = max(6, int(self.cols * area.h / area.w))
+        self.maze = Maze(self.cols, self.rows)
+        self.rng = random.Random()
+        gen = generate_backtracker if self.gen_index == 0 else generate_prim
+        self.gen_iter = gen(self.maze, self.rng)
+        self.generating = True
+        self.gen_acc = 0.0
+        self.gen_head = None
+        self.gen_started = time.perf_counter()
+        self.runs.clear()
+        self.start, self.goal = (0, 0), (self.cols - 1, self.rows - 1)
+        self.player = self.start
+        self.player_draw = [0.0, 0.0]
+        self.player_moves = 0
+        self.player_timer = None
+        self.player_won = False
+        self.layout()
+
+    def finish_generation(self):
+        for cell in self.gen_iter:
+            pass
+        add_loops(self.maze, LOOP_LEVELS[self.loop_index][1], self.rng)
+        self.generating = False
+        self.gen_head = None
+        self.render_full()
+        self.toast(f"Maze ready: {self.cols} x {self.rows}. Press 1-4 to solve or R to race.",
+                   THEME["accent"])
+
+    # maze rendering 
+    def wall_color(self, x, y):
+        return lerp_color(THEME["wall_a"], THEME["wall_b"], (x + y) / (self.cols + self.rows))
+
+    def cell_rect(self, x, y):
+        return pygame.Rect(self.pad + x * self.cs, self.pad + y * self.cs, self.cs, self.cs)
+
+    def fill_cell(self, surf, x, y):
+        if (x, y) in self.maze.visited:
+            color = THEME["floor"] if (x + y) % 2 else THEME["floor_alt"]
+        else:
+            color = THEME["void"]
+        surf.fill(color, self.cell_rect(x, y))
+
+    def draw_walls(self, surf, x, y):
+        w = self.maze.walls[y][x]
+        cs, t, h = self.cs, self.t, self.t // 2
+        px, py = self.pad + x * cs, self.pad + y * cs
+        color = self.wall_color(x, y)
+        if w & N:
+            surf.fill(color, (px - h, py - h, cs + t, t))
+        if w & S:
+            surf.fill(color, (px - h, py + cs - h, cs + t, t))
+        if w & W:
+            surf.fill(color, (px - h, py - h, t, cs + t))
+        if w & E:
+            surf.fill(color, (px + cs - h, py - h, t, cs + t))
+
+    def render_full(self):
+        self.maze_surf.fill(THEME["bg"])
+        for y in range(self.rows):
+            for x in range(self.cols):
+                self.fill_cell(self.maze_surf, x, y)
+        for y in range(self.rows):
+            for x in range(self.cols):
+                self.draw_walls(self.maze_surf, x, y)
+
+    def render_region(self, cx, cy):
+        """Redraw just the cells around (cx, cy). Much cheaper than a full redraw."""
+        x0, y0 = max(0, cx - 1), max(0, cy - 1)
+        x1, y1 = min(self.cols - 1, cx + 1), min(self.rows - 1, cy + 1)
+        clip = pygame.Rect(self.pad + x0 * self.cs, self.pad + y0 * self.cs,
+                           (x1 - x0 + 1) * self.cs, (y1 - y0 + 1) * self.cs)
+        # reach out to the edge of the surface so border walls are included
+        sw, sh = self.maze_surf.get_size()
+        if x0 == 0:
+            clip.width += clip.x
+            clip.x = 0
+        if y0 == 0:
+            clip.height += clip.y
+            clip.y = 0
+        if x1 == self.cols - 1:
+            clip.width = sw - clip.x
+        if y1 == self.rows - 1:
+            clip.height = sh - clip.y
+
+        surf = self.maze_surf
+        surf.set_clip(clip)
+        surf.fill(THEME["bg"])
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                self.fill_cell(surf, x, y)
+        for y in range(max(0, y0 - 1), min(self.rows, y1 + 2)):
+            for x in range(max(0, x0 - 1), min(self.cols, x1 + 2)):
+                self.draw_walls(surf, x, y)
+        surf.set_clip(None)
+
+    # solving 
+    def solve(self, keys, race=False):
+        if self.generating:
+            self.toast("Hold on, the maze is still being built (Space to skip).", THEME["dim"])
+            return
+        if race:
+            self.runs.clear()
+        else:
+            # keep earlier paths on screen, but fade out their explored cells
+            for run in self.runs.values():
+                run.show_explored = False
+                run.overlay.fill((0, 0, 0, 0))
+                if not run.done:
+                    run.shown = len(run.order)
+                    run.path_f = len(run.path) - 1 if run.path else 0
+                    run.done = True
+
+        for key in keys:
+            index = next(i for i, a in enumerate(ALGORITHMS) if a["key"] == key)
+            algo = ALGORITHMS[index]
+            best = math.inf
+            for _ in range(TIMING_RUNS):
+                t0 = time.perf_counter()
+                order, path = SOLVERS[key](self.maze, self.player, self.goal)
+                best = min(best, time.perf_counter() - t0)
+            run = SolverRun(algo, index, order, path, best * 1000, race)
+            run.overlay = pygame.Surface(self.maze_surf.get_size(), pygame.SRCALPHA)
+            self.runs[key] = run
+
+        label = "Race started: all four algorithms" if race else f"{ALGORITHMS[index]['name']} is solving..."
+        self.toast(label, THEME["text"])
+
+    def clear_runs(self):
+        self.runs.clear()
+        self.toast("Trails cleared.", THEME["dim"])
+
+    def paint_explored(self, run, cells):
+        cs, t = self.cs, self.t
+        color = run.algo["color"]
+        if run.race:
+            # in a race every algorithm gets its own corner of each cell
+            q = cs / 4
+            ox = (run.index % 2) * 2 + 1
+            oy = (run.index // 2) * 2 + 1
+            radius = max(1, int(cs * 0.13))
+            for x, y in cells:
+                centre = (int(self.pad + x * cs + ox * q), int(self.pad + y * cs + oy * q))
+                pygame.draw.circle(run.overlay, (*color, 210), centre, radius)
+        else:
+            inset = t // 2 + 1
+            size = cs - 2 * inset + 1
+            if size <= 0:
+                return
+            for x, y in cells:
+                rect = (self.pad + x * cs + inset, self.pad + y * cs + inset, size, size)
+                run.overlay.fill((*color, 50), rect)
+
+    # player 
+    def move_player(self, d):
+        if self.generating or not self.maze.can_move(self.player, d):
+            return
+        dx, dy = DIRS[d]
+        self.player = (self.player[0] + dx, self.player[1] + dy)
+        self.player_moves += 1
+        if self.player_timer is None:
+            self.player_timer = time.perf_counter()
+        if self.player == self.goal and not self.player_won:
+            self.player_won = True
+            secs = time.perf_counter() - self.player_timer
+            self.toast(f"You escaped in {self.player_moves} moves and {secs:.1f} s!", THEME["start"])
+
+    # misc
+    def toast(self, text, color):
+        self.toasts.append([text, color, time.time()])
+        self.toasts = self.toasts[-3:]
+
+    def change_size(self, step):
+        cols = max(MIN_COLS, min(MAX_COLS, self.cols + step))
+        if cols != self.cols:
+            self.cols = cols
+            self.new_maze()
+
+    def skip(self):
+        if self.generating:
+            self.finish_generation()
+        for run in self.runs.values():
+            if not run.done:
+                self.paint_explored(run, run.order[run.shown:])
+                run.shown = len(run.order)
+                run.path_f = len(run.path) - 1 if run.path else 0
+                self.finish_run(run)
+
+    def finish_run(self, run):
+        run.done = True
+        if run.path:
+            self.toast(f"{run.algo['name']}: path of {len(run.path)} cells, "
+                       f"explored {len(run.order)}, {run.ms:.3f} ms", run.algo["color"])
+
+    # events 
+    def handle_event(self, event):
+        if event.type == pygame.QUIT:
+            return False
+        if event.type == pygame.VIDEORESIZE:
+            w = max(MIN_WINDOW[0], event.w)
+            h = max(MIN_WINDOW[1], event.h)
+            self.screen = pygame.display.set_mode((w, h), pygame.RESIZABLE)
+            self.layout()
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            for rect, action in self.hits:
+                if rect.collidepoint(event.pos):
+                    action()
+                    break
+        elif event.type == pygame.KEYDOWN:
+            k = event.key
+            moves = {pygame.K_UP: N, pygame.K_w: N, pygame.K_DOWN: S, pygame.K_s: S,
+                     pygame.K_LEFT: W, pygame.K_a: W, pygame.K_RIGHT: E, pygame.K_d: E}
+            solver_keys = {pygame.K_1: "bfs", pygame.K_2: "dfs", pygame.K_3: "astar", pygame.K_4: "greedy",
+                           pygame.K_KP1: "bfs", pygame.K_KP2: "dfs", pygame.K_KP3: "astar", pygame.K_KP4: "greedy"}
+            if k == pygame.K_ESCAPE:
+                return False
+            if k in moves:
+                self.move_player(moves[k])
+            elif k in solver_keys:
+                self.solve([solver_keys[k]])
+            elif k == pygame.K_r:
+                self.solve([a["key"] for a in ALGORITHMS], race=True)
+            elif k == pygame.K_c:
+                self.clear_runs()
+            elif k == pygame.K_n:
+                self.new_maze()
+            elif k == pygame.K_g:
+                self.toggle_generator()
+            elif k == pygame.K_l:
+                self.cycle_loops()
+            elif k in (pygame.K_EQUALS, pygame.K_PLUS, pygame.K_KP_PLUS):
+                self.change_size(4)
+            elif k in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                self.change_size(-4)
+            elif k == pygame.K_RIGHTBRACKET:
+                self.speed = min(8.0, self.speed * 2)
+            elif k == pygame.K_LEFTBRACKET:
+                self.speed = max(0.125, self.speed / 2)
+            elif k == pygame.K_SPACE:
+                self.skip()
+        return True
+
+    def toggle_generator(self):
+        self.gen_index = (self.gen_index + 1) % len(GENERATORS)
+        self.new_maze()
+
+    def cycle_loops(self):
+        self.loop_index = (self.loop_index + 1) % len(LOOP_LEVELS)
+        self.new_maze()
+
+    # update 
+    def update(self, dt):
+        cells = self.cols * self.rows
+
+        if self.generating:
+            per_second = (cells * (2 if self.gen_index == 0 else 1)) / 3.0
+            self.gen_acc += dt * per_second * self.speed
+            steps = int(self.gen_acc)
+            self.gen_acc -= steps
+            for _ in range(steps):
+                try:
+                    cell = next(self.gen_iter)
+                except StopIteration:
+                    self.finish_generation()
+                    break
+                self.gen_head = cell
+                self.render_region(*cell)
+
+        for run in self.runs.values():
+            if run.done:
+                continue
+            if run.exploring:
+                run.explore_f += dt * max(40, cells / 3.0) * self.speed
+                target = min(len(run.order), int(run.explore_f))
+                self.paint_explored(run, run.order[run.shown:target])
+                run.shown = target
+            elif run.path:
+                run.path_f += dt * max(25, len(run.path) / 1.2) * self.speed
+                if run.path_f >= len(run.path) - 1:
+                    run.path_f = len(run.path) - 1
+                    self.finish_run(run)
+            else:
+                self.finish_run(run)
+
+        # glide the player towards its cell instead of snapping
+        tx, ty = self.player
+        ease = min(1.0, dt * 18)
+        self.player_draw[0] += (tx - self.player_draw[0]) * ease
+        self.player_draw[1] += (ty - self.player_draw[1]) * ease
+
+        now = time.time()
+        self.toasts = [t for t in self.toasts if now - t[2] < 4.0]
+
+    # drawing
+    def cell_center(self, x, y, offset=0.0):
+        ox, oy = self.origin
+        return (ox + x * self.cs + self.cs / 2 + offset, oy + y * self.cs + self.cs / 2 + offset)
+
+    def draw(self):
+        screen = self.screen
+        screen.fill(THEME["bg"])
+        ox, oy = self.origin
+        screen.blit(self.maze_surf, (ox - self.pad, oy - self.pad))
+
+        runs = sorted(self.runs.values(), key=lambda r: r.index)
+        for run in runs:
+            screen.blit(run.overlay, (ox - self.pad, oy - self.pad))
+        self.draw_markers()
+        for run in runs:
+            self.draw_run(run)
+        self.draw_player()
+        if self.gen_head:
+            pygame.draw.circle(screen, THEME["gen_head"], self.cell_center(*self.gen_head),
+                               max(2, self.cs // 3))
+
+        self.draw_toasts()
+        self.draw_hint_bar()
+        self.draw_panel()
+
+    def draw_markers(self):
+        cs = self.cs
+        sx, sy = self.cell_center(*self.start)
+        box = pygame.Rect(0, 0, cs * 0.62, cs * 0.62)
+        box.center = (sx, sy)
+        pygame.draw.rect(self.screen, THEME["start"], box, border_radius=max(2, cs // 6))
+
+        gx, gy = self.cell_center(*self.goal)
+        pulse = (math.sin(time.time() * 4) + 1) / 2
+        radius = cs * (0.3 + 0.06 * pulse)
+        glow = pygame.Surface((cs * 2, cs * 2), pygame.SRCALPHA)
+        pygame.draw.circle(glow, (*THEME["goal"], int(50 + 50 * pulse)), (cs, cs), int(cs * 0.55))
+        self.screen.blit(glow, (gx - cs, gy - cs))
+        pygame.draw.circle(self.screen, THEME["goal"], (gx, gy), max(2, int(radius)))
+
+    def draw_run(self, run):
+        color = run.algo["color"]
+        cs = self.cs
+        # show the cell each algorithm is looking at right now
+        if run.exploring and run.shown:
+            x, y = run.order[run.shown - 1]
+            pygame.draw.circle(self.screen, lighten(color, 60), self.cell_center(x, y), max(2, cs // 4))
+            return
+        if not run.path:
+            return
+
+        offset = (run.index - 1.5) * cs * 0.13 if len(self.runs) > 1 else 0.0
+        width = max(2, cs // (7 if len(self.runs) > 1 else 5))
+        whole = int(run.path_f)
+        points = [self.cell_center(x, y, offset) for x, y in run.path[: whole + 1]]
+        frac = run.path_f - whole
+        if frac > 0 and whole + 1 < len(run.path):
+            a = points[-1]
+            b = self.cell_center(*run.path[whole + 1], offset)
+            points.append((a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac))
+        if len(points) >= 2:
+            pygame.draw.lines(self.screen, color, False, points, width)
+            for p in points[1:-1]:
+                pygame.draw.circle(self.screen, color, p, width / 2)
+        head = points[-1]
+        pygame.draw.circle(self.screen, lighten(color, 50), head, max(3, width))
+
+    def draw_player(self):
+        if self.generating:
+            return
+        cs = self.cs
+        px, py = self.cell_center(*self.player_draw)
+        glow = pygame.Surface((cs * 2, cs * 2), pygame.SRCALPHA)
+        pygame.draw.circle(glow, (255, 255, 255, 45), (cs, cs), int(cs * 0.6))
+        self.screen.blit(glow, (px - cs, py - cs))
+        pygame.draw.circle(self.screen, THEME["player"], (px, py), max(3, int(cs * 0.3)))
+        pygame.draw.circle(self.screen, THEME["bg"], (px, py), max(1, int(cs * 0.12)))
+
+    def draw_toasts(self):
+        area = self.maze_area()
+        y = area.bottom - 12
+        now = time.time()
+        for text, color, born in reversed(self.toasts):
+            age = now - born
+            alpha = 255 if age < 3.2 else int(255 * (4.0 - age) / 0.8)
+            label = self.f_body.render(text, True, color)
+            box = pygame.Rect(0, 0, label.get_width() + 28, label.get_height() + 14)
+            box.midbottom = (area.centerx, y)
+            card = pygame.Surface(box.size, pygame.SRCALPHA)
+            pygame.draw.rect(card, (*THEME["panel"], 230), card.get_rect(), border_radius=10)
+            card.blit(label, (14, 7))
+            card.set_alpha(max(0, alpha))
+            self.screen.blit(card, box)
+            y = box.top - 6
+
+    def draw_hint_bar(self):
+        sw, sh = self.screen.get_size()
+        text = ("Arrows / WASD move   |   1-4 solve   |   R race   |   "
+                "N new maze   |   Space skip   |   [ ] speed")
+        label = self.f_small.render(text, True, THEME["dim"])
+        area = self.maze_area()
+        self.screen.blit(label, (area.centerx - label.get_width() // 2, sh - 38))
+
+    # side panel
+    def button(self, rect, label, action, color=None, hotkey=""):
+        mouse = pygame.mouse.get_pos()
+        hover = rect.collidepoint(mouse)
+        pygame.draw.rect(self.screen, THEME["card_hover"] if hover else THEME["card"], rect, border_radius=9)
+        if color:
+            pygame.draw.rect(self.screen, color, rect, 2, border_radius=9)
+        text = self.f_bold.render(label, True, color or THEME["text"])
+        self.screen.blit(text, (rect.x + 12, rect.centery - text.get_height() // 2))
+        if hotkey:
+            key = self.f_small.render(hotkey, True, THEME["dim"])
+            self.screen.blit(key, (rect.right - key.get_width() - 10, rect.centery - key.get_height() // 2))
+        self.hits.append((rect, action))
+
+    def section(self, x, y, title):
+        self.screen.blit(self.f_head.render(title, True, THEME["dim"]), (x, y))
+        return y + 24
+
+    def draw_panel(self):
+        sw, sh = self.screen.get_size()
+        x0 = sw - PANEL_W
+        pygame.draw.rect(self.screen, THEME["panel"], (x0, 0, PANEL_W, sh))
+        self.hits = []
+        x, y = x0 + 20, 20
+        inner = PANEL_W - 40
+
+        self.screen.blit(self.f_title.render("Maze Lab", True, THEME["text"]), (x, y))
+        y += 40
+        sub = "Building maze..." if self.generating else "Pick an algorithm and watch it think"
+        self.screen.blit(self.f_small.render(sub, True, THEME["accent"]), (x, y))
+        y += 30
+
+        # buttons
+        bw, bh, gap = (inner - 10) // 2, 36, 10
+        col2 = x + bw + gap
+        y = self.section(x, y, "MAZE")
+        self.button(pygame.Rect(x, y, bw, bh), "New maze", self.new_maze, hotkey="N")
+        self.button(pygame.Rect(col2, y, bw, bh), GENERATORS[self.gen_index], self.toggle_generator, hotkey="G")
+        y += bh + 8
+        self.button(pygame.Rect(x, y, bw, bh), f"Loops: {LOOP_LEVELS[self.loop_index][0]}",
+                    self.cycle_loops, hotkey="L")
+        self.button(pygame.Rect(col2, y, bw, bh), "Clear trails", self.clear_runs, hotkey="C")
+        y += bh + 16
+
+        y = self.section(x, y, "SOLVE")
+        for i, algo in enumerate(ALGORITHMS):
+            bx = x if i % 2 == 0 else col2
+            self.button(pygame.Rect(bx, y, bw, bh), algo["name"],
+                        lambda k=algo["key"]: self.solve([k]), algo["color"], algo["hotkey"])
+            if i % 2 == 1:
+                y += bh + 8
+        self.button(pygame.Rect(x, y, inner, bh), "Race all four",
+                    lambda: self.solve([a["key"] for a in ALGORITHMS], race=True), THEME["accent"], "R")
+        y += bh + 18
+
+        y = self.draw_results(x, y, inner)
+
+        y = self.section(x, y + 6, "INFO")
+        info = [
+            f"Size {self.cols} x {self.rows}  ({self.cols * self.rows} cells)",
+            f"Animation speed {self.speed:g}x   ( [ and ] )",
+            f"Maze size  + / -     Player moves {self.player_moves}",
+        ]
+        for line in info:
+            self.screen.blit(self.f_small.render(line, True, THEME["text"]), (x, y))
+            y += 19
+
+    def draw_results(self, x, y, inner):
+        y = self.section(x, y, f"RESULTS  (best of {TIMING_RUNS} runs)")
+        finished = [r for r in self.runs.values() if r.done and r.path]
+        fastest = min((r.ms for r in finished), default=None)
+        shortest = min((len(r.path) for r in finished), default=None)
+        least = min((len(r.order) for r in finished), default=None)
+
+        for algo in ALGORITHMS:
+            run = self.runs.get(algo["key"])
+            card = pygame.Rect(x, y, inner, 56)
+            pygame.draw.rect(self.screen, THEME["card"], card, border_radius=9)
+            pygame.draw.rect(self.screen, algo["color"], (card.x, card.y, 5, card.h),
+                             border_top_left_radius=9, border_bottom_left_radius=9)
+
+            name = self.f_bold.render(f"{algo['name']}", True, algo["color"])
+            self.screen.blit(name, (card.x + 14, card.y + 7))
+            full = self.f_small.render(algo["full"], True, THEME["dim"])
+            self.screen.blit(full, (card.x + 20 + name.get_width(), card.y + 9))
+
+            status = run.status if run else "Not run"
+            st_color = THEME["start"] if status == "Solved" else THEME["dim"]
+            st = self.f_small.render(status, True, st_color)
+            self.screen.blit(st, (card.right - st.get_width() - 12, card.y + 9))
+
+            if run and run.done and run.path:
+                line = f"{run.ms:.3f} ms    explored {len(run.order)}    path {len(run.path)}"
+                self.screen.blit(self.f_small.render(line, True, THEME["text"]), (card.x + 14, card.y + 32))
+                badges = []
+                if len(finished) > 1:
+                    if run.ms == fastest:
+                        badges.append("FASTEST")
+                    if len(run.path) == shortest:
+                        badges.append("SHORTEST")
+                    if len(run.order) == least:
+                        badges.append("LEAST WORK")
+                bx = card.right - 10
+                for badge in reversed(badges[:1]):
+                    lbl = self.f_small.render(badge, True, THEME["bg"])
+                    pill = pygame.Rect(0, 0, lbl.get_width() + 10, lbl.get_height() + 2)
+                    pill.topright = (bx, card.y + 30)
+                    pygame.draw.rect(self.screen, algo["color"], pill, border_radius=6)
+                    self.screen.blit(lbl, (pill.x + 5, pill.y + 1))
+            elif run:
+                progress = run.shown / max(1, len(run.order))
+                bar = pygame.Rect(card.x + 14, card.y + 36, card.w - 28, 6)
+                pygame.draw.rect(self.screen, THEME["bg"], bar, border_radius=3)
+                fill = bar.copy()
+                fill.w = int(bar.w * progress)
+                pygame.draw.rect(self.screen, algo["color"], fill, border_radius=3)
+            else:
+                hint = self.f_small.render(f"Press {algo['hotkey']} to run", True, THEME["dim"])
+                self.screen.blit(hint, (card.x + 14, card.y + 32))
+            y += card.h + 8
+        return y
+
+    # main loop
+    def run(self):
+        running = True
+        while running:
+            dt = self.clock.tick(FPS) / 1000.0
+            for event in pygame.event.get():
+                if not self.handle_event(event):
+                    running = False
+            self.update(dt)
+            self.draw()
+            pygame.display.flip()
+
+
+def main():
+    pygame.init()
+    pygame.display.set_caption("Maze Lab: generator and solver")
+    screen = pygame.display.set_mode(WINDOW_SIZE, pygame.RESIZABLE)
+    pygame.key.set_repeat(170, 55)
+    MazeLab(screen).run()
+    pygame.quit()
+    sys.exit()
+
+
+if __name__ == "__main__":
+    main()
